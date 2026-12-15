@@ -1186,6 +1186,60 @@ test('设置行提供导出/导入按钮（否则用户没法保住选择）', (
   assert.ok(/\.dsh-thm-ioBtn/.test(CODE_ONLY), '缺导入导出按钮样式')
 })
 
+group('12. 「重启后打开设置看不到热图」回归：首帧不能等全部会话补齐')
+
+// 这组对应一次真实反馈：「每次重启 dsh 后打开设置不能直接看到热图，
+// 而是要等它加载 30 多个会话才显示」。根因有两条，分别由下面两个用例钉住。
+
+test('heat.lastPartialDraw 必须初始化：否则节流恒不成立，首帧被拖到全部补齐之后', () => {
+  // 直接的算术事实：未初始化时 now - undefined 是 NaN，而 NaN >= 120 恒为 false。
+  const never = Number.isNaN(Date.now() - undefined)
+  assert.equal(never, true, '前提变了：现在 NaN 比较居然能成立？')
+  assert.equal(Date.now() - undefined >= 120, false, 'NaN >= 120 必须为 false')
+
+  // 结构断言：字段确实出现在 heat 对象字面量里，且初值为 0。
+  assert.ok(/lastPartialDraw:\s*0/.test(CODE_ONLY),
+    'heat 对象必须声明 lastPartialDraw: 0，否则 now - undefined = NaN，增量重绘永不发生')
+})
+
+test('首帧走持久化快照：跨重启也能立刻出图，而不是等 RPC', () => {
+  // 必须有「读快照 → 直接画」这条同步路径
+  assert.ok(/function\s+loadSnapshot\s*\(/.test(CODE_ONLY), '缺 loadSnapshot：跨重启首帧没有数据来源')
+  assert.ok(/function\s+saveSnapshot\s*\(/.test(CODE_ONLY), '缺 saveSnapshot：快照永远不会被写出来')
+  assert.ok(/loadSnapshot\(\)[\s\S]{0,400}?draw\(/.test(CODE_ONLY),
+    'mountOnce 里必须在真实取数之前先拿快照画一帧')
+  // 快照只在**成功**取数后写，避免把空图固化
+  const ensure = srcOf('ensureData')
+  assert.ok(typeof ensure === 'string' && ensure !== '', '找不到 ensureData')
+  assert.ok(/saveSnapshot\(/.test(ensure), 'saveSnapshot 必须由 ensureData 的成功分支调用')
+})
+
+test('快照只存聚合结果、拒绝脏数据、且有保鲜期', () => {
+  // 体积恒定：存 byDay 聚合而不是完整会话列表
+  assert.ok(/byDay/.test(CODE_ONLY), '快照应存按天聚合的 byDay')
+  // 保鲜期：太旧的快照不画
+  assert.ok(/SNAPSHOT_MAX_AGE_MS/.test(CODE_ONLY), '缺快照保鲜期，会把一周前的数字当现状')
+  // 键形状校验：只认 YYYY-MM-DD
+  assert.ok(/\^\\d\{4\}-\\d\{2\}-\\d\{2\}\$/.test(CLIENT_SRC) || /\d\{4\}-\\d\{2\}-\\d\{2\}/.test(CLIENT_SRC),
+    'loadSnapshot 必须校验日期键形状，避免脏键进模型')
+})
+
+test('modelFromUsage 与 buildModel 口径一致（快照首帧不会画出不一样的分档）', () => {
+  const W = api.heatmapWindow(new Date(2026, 9, 21, 12))
+  // session(id, updatedAt, buckets) 是文件里既有的列表项构造器（:236）。
+  const items = [
+    session('s1', new Date(2026, 9, 20, 10).getTime(), { uncachedInputTokens: 1000 }),
+    session('s2', new Date(2026, 9, 19, 10).getTime(), { uncachedInputTokens: 3000 }),
+  ]
+  const direct = api.buildModel(items, W, 'green')
+  const usage = api.collectUsage(items, W)
+  const rebuilt = api.modelFromUsage(usage, W, 'green')
+  assert.deepEqual(rebuilt.days.map((d) => d.tokens), direct.days.map((d) => d.tokens),
+    'modelFromUsage 画出的每日数值必须与 buildModel 一致')
+  assert.deepEqual(rebuilt.thresholds, direct.thresholds,
+    'modelFromUsage 的分档阈值必须与 buildModel 一致')
+})
+
 // ── 汇总 ─────────────────────────────────────────────────────────────────────
 // 先把异步用例跑完（串行），再汇总。
 for (const [name, fn] of pending) {
